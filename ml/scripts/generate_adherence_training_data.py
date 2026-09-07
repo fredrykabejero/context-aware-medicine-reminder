@@ -16,8 +16,18 @@ Real activity_bucket values are reused from HAR70+/UCI HAR wherever
 possible; "running" and "in_vehicle" are absent from those datasets (a
 documented gap -- see thesis limitations), so they are gap-filled with
 explicitly flagged synthetic rows.
+
+The location_home feature is drawn from an hour-of-day probability curve
+calibrated on real GeoLife GPS trajectories (calibrate_geolife_home.py),
+rather than a flat coin flip -- see geolife_home_calibration.json. This is
+GeoLife's role per the thesis: it calibrates the synthetic generator's
+location assumptions, it is not fed into the Random Forest directly (GPS
+coordinates are a different feature space than the model's binary
+location_home flag). Falls back to a flat 0.6 if the calibration file is
+absent, so this script still runs standalone.
 """
 
+import json
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -25,6 +35,7 @@ from pathlib import Path
 RNG = np.random.default_rng(42)
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "processed"
+GEOLIFE_CALIBRATION_PATH = DATA_DIR / "geolife_home_calibration.json"
 
 ACTIVITY_CLASSES = ["stationary", "walking", "running", "in_vehicle"]
 ROUTINE_PEAK_HOURS = [8, 12, 18, 20]  # typical medication windows
@@ -62,6 +73,31 @@ def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 
 
+def load_geolife_calibration():
+    if not GEOLIFE_CALIBRATION_PATH.exists():
+        print(f"WARNING: {GEOLIFE_CALIBRATION_PATH} not found -- run "
+              f"calibrate_geolife_home.py first. Falling back to a flat "
+              f"P(home)=0.6 for all hours.")
+        return None
+    with open(GEOLIFE_CALIBRATION_PATH) as f:
+        return json.load(f)
+
+
+def sample_location_home(hour: np.ndarray, day_of_week: np.ndarray, calibration) -> np.ndarray:
+    n = len(hour)
+    if calibration is None:
+        prob = np.full(n, 0.6)
+    else:
+        hourly = np.array(calibration["hourly_home_probability"])
+        prob = hourly[hour.astype(int)]
+        weekday_mean = calibration["weekday_home_probability_mean"]
+        weekend_mean = calibration["weekend_home_probability_mean"]
+        weekend_delta = weekend_mean - weekday_mean
+        is_weekend = day_of_week >= 5
+        prob = np.clip(prob + np.where(is_weekend, weekend_delta, 0.0), 0.0, 1.0)
+    return (RNG.random(n) < prob).astype(int)
+
+
 def main():
     real = pd.read_parquet(DATA_DIR / "activity_features.parquet")[
         ["source", "subject_id", "activity_bucket"]
@@ -91,9 +127,13 @@ def main():
     df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
     n = len(df)
 
-    df["location_home"] = (RNG.random(n) < 0.6).astype(int)
+    calibration = load_geolife_calibration()
+
     df["hour"] = sample_hours(n)
     df["day_of_week"] = RNG.integers(0, 7, n)
+    df["location_home"] = sample_location_home(
+        df["hour"].to_numpy(), df["day_of_week"].to_numpy(), calibration
+    )
     df["recent_adherence_rate"] = np.clip(RNG.beta(5, 2, n), 0, 1)
     df["is_routine_period"] = is_routine_period(df["hour"].to_numpy())
 
@@ -137,6 +177,8 @@ def main():
     df.to_parquet(out_path, index=False)
 
     print(f"Saved {len(df)} rows to {out_path}")
+    print(f"location_home calibration: {'GeoLife-calibrated' if calibration else 'flat 0.6 fallback'}")
+    print(f"Overall location_home rate: {df['location_home'].mean():.3f}")
     print("\nactivity_bucket distribution:")
     print(df["activity_bucket"].value_counts())
     print(f"\nfavorable (RF target) rate: {df['favorable'].mean():.3f}")
